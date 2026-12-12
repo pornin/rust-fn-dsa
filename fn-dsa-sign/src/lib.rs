@@ -319,6 +319,100 @@ macro_rules! sign_key_impl {
             return if rr { Some(()) } else { None };
         }
     }
+
+    #[cfg(feature = "hazmat")]
+    impl $typename {
+
+        /// HAZMAT: sample one short preimage of a caller-supplied target.
+        ///
+        /// This is one trapdoor sampling, the step inside FN-DSA signing
+        /// that follows hashing to a point. On success, `s1` and `s2`
+        /// satisfy `s1 + s2*h = target mod q`, where `h` is the public key.
+        ///
+        /// **No norm check is applied.** The output is a single sample from
+        /// the trapdoor sampler, before FN-DSA's rejection on the norm bound
+        /// and on the encoded length. It is meant for constructions that
+        /// apply their own acceptance test (for instance, ring signatures
+        /// that bound the joint norm of several responses). Releasing a
+        /// sample that such a test would reject may leak information about
+        /// the signing key. The caller must also make every target
+        /// unpredictable (for instance, by hashing it with a fresh salt),
+        /// as FN-DSA does with its nonce.
+        ///
+        /// Parameters:
+        ///
+        ///  - `rng`: a cryptographically secure random source; it is
+        ///    hedged with the signing key and the target, as in `sign()`
+        ///  - `target`: `n` values, each in `0..q` (q = 12289)
+        ///  - `s1`, `s2`: output buffers of `n` values each
+        ///
+        /// Returns `false` if a sampled coefficient is outside the `i16`
+        /// range. In that case, discard the contents of both output buffers.
+        /// On `true`, apply the construction's acceptance test before using
+        /// the sample.
+        #[must_use = "discard both output buffers' contents if sampling returns false"]
+        pub fn sample_preimage_hazmat<T: CryptoRng + RngCore>(&mut self,
+            rng: &mut T, target: &[u16], s1: &mut [i16], s2: &mut [i16])
+            -> bool
+        {
+            let n = 1usize << self.logn;
+            assert!(target.len() == n);
+            assert!(s1.len() == n);
+            assert!(s2.len() == n);
+            let mut bad = 0u32;
+            for &t in target {
+                bad |= (12288u32.wrapping_sub(t as u32)) >> 31;
+            }
+            assert!(bad == 0);
+
+            // Hedged seed: SHAKE256 over the hashed signing key, a
+            // separator, the target (16-bit little-endian), and 40 bytes
+            // from the RNG. The separator 0xFF and the input length keep
+            // this apart from the hedging in sign().
+            let mut seed = [0u8; 41];
+            rng.fill_bytes(&mut seed[..40]);
+            let mut sh = SHAKE256::new();
+            sh.inject(&self.hashed_sign_key);
+            sh.inject(&[0xFFu8]);
+            for &t in target {
+                sh.inject(&t.to_le_bytes());
+            }
+            sh.inject(&seed[..40]);
+            sh.flip();
+            sh.extract(&mut seed[..40]);
+            seed[40] = 0;
+
+            let hm = &mut self.tmp_u16[..n];
+            hm.copy_from_slice(target);
+
+            #[cfg(all(not(feature = "no_avx2"), target_arch = "x86_64"))]
+            if self.use_avx2 {
+                unsafe {
+                    let mut samp =
+                        sign_avx2::new_sampler::<SHAKE256_PRNG>(self.logn, &seed);
+                    sign_avx2::sample_point_avx2_inner(self.logn, &mut samp,
+                        hm, &self.f[..n], &self.g[..n], &self.F[..n],
+                        &self.G[..n],
+                        #[cfg(not(feature = "small_context"))]
+                        &self.basis[..(4 * n)],
+                        &mut self.tmp_flr);
+                }
+                seed.zeroize();
+                return preimage_from_point(self.logn, hm, &self.tmp_flr,
+                    s1, s2);
+            }
+
+            let mut samp =
+                sampler::Sampler::<SHAKE256_PRNG>::new(self.logn, &seed);
+            sample_point_inner(self.logn, &mut samp, hm,
+                &self.f[..n], &self.g[..n], &self.F[..n], &self.G[..n],
+                #[cfg(not(feature = "small_context"))]
+                &self.basis[..(4 * n)],
+                &mut self.tmp_flr);
+            seed.zeroize();
+            preimage_from_point(self.logn, hm, &self.tmp_flr, s1, s2)
+        }
+    }
 } }
 
 // A SigningKey type that supports the standard degrees (512 and 1024).
@@ -479,6 +573,217 @@ fn compute_basis_inner(logn: u32,
 // 1/12289
 const INV_Q: flr::FLR = flr::FLR::scaled(6004310871091074, -66);
 
+// One trapdoor sampling for the target (hm, 0). On output, tmp_flr[4n..5n]
+// and tmp_flr[5n..6n] hold t0 and t1 (not in FFT format), such that
+// s1 = hm - rint(t0) and s2 = -rint(t1) satisfy s1 + s2*h = hm mod q.
+// No norm check is applied here.
+// The key polynomials are used only to recompute the basis with
+// "small_context".
+#[cfg_attr(not(feature = "small_context"), allow(unused_variables))]
+fn sample_point_inner<P: PRNG>(logn: u32, samp: &mut sampler::Sampler<P>,
+    hm: &[u16], f: &[i8], g: &[i8], F: &[i8], G: &[i8],
+    #[cfg(not(feature = "small_context"))]
+    basis: &[flr::FLR],
+    tmp_flr: &mut [flr::FLR])
+{
+    let n = 1usize << logn;
+
+    // Lattice basis is B = [[g, -f], [G, -F]]. We need it in FFT
+    // format, then we compute the Gram matrix G = B*adj(B).
+    // Formulas are:
+    //   g00 = b00*adj(b00) + b01*adj(b01)
+    //   g01 = b00*adj(b10) + b01*adj(b11)
+    //   g10 = b10*adj(b00) + b11*adj(b01)
+    //   g11 = b10*adj(b10) + b11*adj(b11)
+    //
+    // For historical reasons, this implementation uses g00,
+    // g01 and g11 (upper triangle), and omits g10, which is
+    // equal to adj(g01).
+    //
+    // We need the following in tmp_flr:
+    //   g00 g01 g11 b11 b01
+
+    #[cfg(feature = "small_context")]
+    {
+        // We do not have a precomputed basis, we recompute it.
+        compute_basis_inner(logn, f, g, F, G, tmp_flr);
+
+        let (b00, work) = tmp_flr.split_at_mut(n);
+        let (b01, work) = work.split_at_mut(n);
+        let (b10, work) = work.split_at_mut(n);
+        let (b11, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, _) = work.split_at_mut(n);
+
+        // t0 <- b01*adj(b01)
+        t0.copy_from_slice(&*b01);
+        poly::poly_mulownadj_fft(logn, t0);
+
+        // t1 <- b00*adj(b10)
+        t1.copy_from_slice(&*b00);
+        poly::poly_muladj_fft(logn, t1, b10);
+
+        // b00 <- b00*adj(b00)
+        poly::poly_mulownadj_fft(logn, b00);
+
+        // b00 <- g00
+        poly::poly_add(logn, b00, t0);
+
+        // Save b01 into t0.
+        t0.copy_from_slice(b01);
+
+        // b01 <- g01
+        poly::poly_muladj_fft(logn, b01, b11);
+        poly::poly_add(logn, b01, t1);
+
+        // b10 <- b10*adj(b10)
+        poly::poly_mulownadj_fft(logn, b10);
+
+        // b10 <- g11
+        t1.copy_from_slice(b11);
+        poly::poly_mulownadj_fft(logn, t1);
+        poly::poly_add(logn, b10, t1);
+    }
+
+    #[cfg(not(feature = "small_context"))]
+    {
+        // We have the precomputed basis B in FFT format.
+        let (b00, work) = basis.split_at(n);
+        let (b01, work) = work.split_at(n);
+        let (b10, work) = work.split_at(n);
+        let (b11, _) = work.split_at(n);
+
+        let (g00, work) = tmp_flr.split_at_mut(n);
+        let (g01, work) = work.split_at_mut(n);
+        let (g11, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, _) = work.split_at_mut(n);
+
+        g00.copy_from_slice(b00);
+        poly::poly_mulownadj_fft(logn, g00);
+        t0.copy_from_slice(b01);
+        poly::poly_mulownadj_fft(logn, t0);
+        poly::poly_add(logn, g00, t0);
+
+        g01.copy_from_slice(b00);
+        poly::poly_muladj_fft(logn, g01, b10);
+        t0.copy_from_slice(b01);
+        poly::poly_muladj_fft(logn, t0, b11);
+        poly::poly_add(logn, g01, t0);
+
+        g11.copy_from_slice(b10);
+        poly::poly_mulownadj_fft(logn, g11);
+        t0.copy_from_slice(b11);
+        poly::poly_mulownadj_fft(logn, t0);
+        poly::poly_add(logn, g11, t0);
+
+        t0.copy_from_slice(b11);
+        t1.copy_from_slice(b01);
+    }
+
+    // Memory layout at this point:
+    //   g00 g01 g11 b11 b01
+
+    {
+        let (_, work) = tmp_flr.split_at_mut(3 * n);
+        let (b11, work) = work.split_at_mut(n);
+        let (b01, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, _) = work.split_at_mut(n);
+
+        // Set the target (t0,t1) to [hm, 0].
+        // (t1 is not actually set; subsequent computations take into
+        // account that it is conceptually zero)
+        for i in 0..n {
+            t0[i] = flr::FLR::from_i32(hm[i] as i32);
+        }
+
+        // Apply the lattice basis to obtain the real target vector
+        // (after normalization with regard to the modulus).
+        poly::FFT(logn, t0);
+        t1.copy_from_slice(t0);
+        poly::poly_mul_fft(logn, t1, b01);
+        poly::poly_mulconst(logn, t1, -INV_Q);
+        poly::poly_mul_fft(logn, t0, b11);
+        poly::poly_mulconst(logn, t0, INV_Q);
+    }
+
+    // b01 and b11 can now be discarded; we move back (t0, t1).
+    tmp_flr.copy_within((5 * n)..(7 * n), 3 * n);
+
+    // Memory layout at this point:
+    //   g00 g01 g11 t0 t1
+
+    {
+        // Apply sampling.
+        let (g00, work) = tmp_flr.split_at_mut(n);
+        let (g01, work) = work.split_at_mut(n);
+        let (g11, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, work) = work.split_at_mut(n);
+        samp.ffsamp_fft(t0, t1, g00, g01, g11, work);
+    }
+
+    // Rearrange layout back to:
+    //   b00 b01 b10 b11 t0 t1
+    tmp_flr.copy_within((3 * n)..(5 * n), 4 * n);
+
+    #[cfg(feature = "small_context")]
+    compute_basis_inner(logn, f, g, F, G, tmp_flr);
+
+    #[cfg(not(feature = "small_context"))]
+    tmp_flr[..(4 * n)].copy_from_slice(&basis[..(4 * n)]);
+
+    let (b00, work) = tmp_flr.split_at_mut(n);
+    let (b01, work) = work.split_at_mut(n);
+    let (b10, work) = work.split_at_mut(n);
+    let (b11, work) = work.split_at_mut(n);
+    let (t0, work) = work.split_at_mut(n);
+    let (t1, work) = work.split_at_mut(n);
+    let (tx, work) = work.split_at_mut(n);
+    let (ty, _) = work.split_at_mut(n);
+
+    // Get the lattice point corresponding to the sampled vector.
+    // TODO: code below works in the FFT domain; on architectures
+    // without a usable hardware FPU, it would be faster to convert
+    // the sampled vector back to integers, then get the lattice
+    // point modulo q with the NTT.
+    tx.copy_from_slice(t0);
+    ty.copy_from_slice(t1);
+    poly::poly_mul_fft(logn, tx, b00);
+    poly::poly_mul_fft(logn, ty, b10);
+    poly::poly_add(logn, tx, ty);
+    ty.copy_from_slice(t0);
+    poly::poly_mul_fft(logn, ty, b01);
+    t0.copy_from_slice(tx);
+    poly::poly_mul_fft(logn, t1, b11);
+    poly::poly_add(logn, t1, ty);
+    poly::iFFT(logn, t0);
+    poly::iFFT(logn, t1);
+}
+
+// Read (s1, s2) from the output of sample_point_inner() (or its AVX2
+// version): s1 = hm - rint(t0), s2 = -rint(t1). Returns false if a value
+// does not fit in an i16. The flag is accumulated without branching.
+#[cfg(feature = "hazmat")]
+fn preimage_from_point(logn: u32, hm: &[u16], tmp_flr: &[flr::FLR],
+    s1: &mut [i16], s2: &mut [i16]) -> bool
+{
+    let n = 1usize << logn;
+    let t0 = &tmp_flr[(4 * n)..(5 * n)];
+    let t1 = &tmp_flr[(5 * n)..(6 * n)];
+    let mut ov = 0u64;
+    for i in 0..n {
+        let z = (hm[i] as i64) - t0[i].rint();
+        ov |= ((z + 32768) as u64) >> 16;
+        s1[i] = z as i16;
+        let z = -t1[i].rint();
+        ov |= ((z + 32768) as u64) >> 16;
+        s2[i] = z as i16;
+    }
+    ov == 0
+}
+
 fn sign_inner<P: PRNG>(logn: u32, seed: &[u8],
     f: &[i8], g: &[i8], F: &[i8], G: &[i8],
     mu: &[u8], sig: &mut [u8],
@@ -515,178 +820,15 @@ fn sign_inner<P: PRNG>(logn: u32, seed: &[u8],
         let hm = &mut tmp_u16[0..n];
         hash_to_point(&nonce, mu, hm);
 
-        // Lattice basis is B = [[g, -f], [G, -F]]. We need it in FFT
-        // format, then we compute the Gram matrix G = B*adj(B).
-        // Formulas are:
-        //   g00 = b00*adj(b00) + b01*adj(b01)
-        //   g01 = b00*adj(b10) + b01*adj(b11)
-        //   g10 = b10*adj(b00) + b11*adj(b01)
-        //   g11 = b10*adj(b10) + b11*adj(b11)
-        //
-        // For historical reasons, this implementation uses g00,
-        // g01 and g11 (upper triangle), and omits g10, which is
-        // equal to adj(g01).
-        //
-        // We need the following in tmp_flr:
-        //   g00 g01 g11 b11 b01
+        // Sample a lattice point close to (hm, 0).
+        sample_point_inner(logn, &mut samp, hm, f, g, F, G,
+            #[cfg(not(feature = "small_context"))]
+            basis,
+            tmp_flr);
 
-        #[cfg(feature = "small_context")]
-        {
-            // We do not have a precomputed basis, we recompute it.
-            compute_basis_inner(logn, f, g, F, G, tmp_flr);
-
-            let (b00, work) = tmp_flr.split_at_mut(n);
-            let (b01, work) = work.split_at_mut(n);
-            let (b10, work) = work.split_at_mut(n);
-            let (b11, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, _) = work.split_at_mut(n);
-
-            // t0 <- b01*adj(b01)
-            t0.copy_from_slice(&*b01);
-            poly::poly_mulownadj_fft(logn, t0);
-
-            // t1 <- b00*adj(b10)
-            t1.copy_from_slice(&*b00);
-            poly::poly_muladj_fft(logn, t1, b10);
-
-            // b00 <- b00*adj(b00)
-            poly::poly_mulownadj_fft(logn, b00);
-
-            // b00 <- g00
-            poly::poly_add(logn, b00, t0);
-
-            // Save b01 into t0.
-            t0.copy_from_slice(b01);
-
-            // b01 <- g01
-            poly::poly_muladj_fft(logn, b01, b11);
-            poly::poly_add(logn, b01, t1);
-
-            // b10 <- b10*adj(b10)
-            poly::poly_mulownadj_fft(logn, b10);
-
-            // b10 <- g11
-            t1.copy_from_slice(b11);
-            poly::poly_mulownadj_fft(logn, t1);
-            poly::poly_add(logn, b10, t1);
-        }
-
-        #[cfg(not(feature = "small_context"))]
-        {
-            // We have the precomputed basis B in FFT format.
-            let (b00, work) = basis.split_at(n);
-            let (b01, work) = work.split_at(n);
-            let (b10, work) = work.split_at(n);
-            let (b11, _) = work.split_at(n);
-
-            let (g00, work) = tmp_flr.split_at_mut(n);
-            let (g01, work) = work.split_at_mut(n);
-            let (g11, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, _) = work.split_at_mut(n);
-
-            g00.copy_from_slice(b00);
-            poly::poly_mulownadj_fft(logn, g00);
-            t0.copy_from_slice(b01);
-            poly::poly_mulownadj_fft(logn, t0);
-            poly::poly_add(logn, g00, t0);
-
-            g01.copy_from_slice(b00);
-            poly::poly_muladj_fft(logn, g01, b10);
-            t0.copy_from_slice(b01);
-            poly::poly_muladj_fft(logn, t0, b11);
-            poly::poly_add(logn, g01, t0);
-
-            g11.copy_from_slice(b10);
-            poly::poly_mulownadj_fft(logn, g11);
-            t0.copy_from_slice(b11);
-            poly::poly_mulownadj_fft(logn, t0);
-            poly::poly_add(logn, g11, t0);
-
-            t0.copy_from_slice(b11);
-            t1.copy_from_slice(b01);
-        }
-
-        // Memory layout at this point:
-        //   g00 g01 g11 b11 b01
-
-        {
-            let (_, work) = tmp_flr.split_at_mut(3 * n);
-            let (b11, work) = work.split_at_mut(n);
-            let (b01, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, _) = work.split_at_mut(n);
-
-            // Set the target (t0,t1) to [hm, 0].
-            // (t1 is not actually set; subsequent computations take into
-            // account that it is conceptually zero)
-            for i in 0..n {
-                t0[i] = flr::FLR::from_i32(hm[i] as i32);
-            }
-
-            // Apply the lattice basis to obtain the real target vector
-            // (after normalization with regard to the modulus).
-            poly::FFT(logn, t0);
-            t1.copy_from_slice(t0);
-            poly::poly_mul_fft(logn, t1, b01);
-            poly::poly_mulconst(logn, t1, -INV_Q);
-            poly::poly_mul_fft(logn, t0, b11);
-            poly::poly_mulconst(logn, t0, INV_Q);
-        }
-
-        // b01 and b11 can now be discarded; we move back (t0, t1).
-        tmp_flr.copy_within((5 * n)..(7 * n), 3 * n);
-
-        // Memory layout at this point:
-        //   g00 g01 g11 t0 t1
-
-        {
-            // Apply sampling.
-            let (g00, work) = tmp_flr.split_at_mut(n);
-            let (g01, work) = work.split_at_mut(n);
-            let (g11, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, work) = work.split_at_mut(n);
-            samp.ffsamp_fft(t0, t1, g00, g01, g11, work);
-        }
-
-        // Rearrange layout back to:
-        //   b00 b01 b10 b11 t0 t1
-        tmp_flr.copy_within((3 * n)..(5 * n), 4 * n);
-
-        #[cfg(feature = "small_context")]
-        compute_basis_inner(logn, f, g, F, G, tmp_flr);
-
-        #[cfg(not(feature = "small_context"))]
-        tmp_flr[..(4 * n)].copy_from_slice(&basis[..(4 * n)]);
-
-        let (b00, work) = tmp_flr.split_at_mut(n);
-        let (b01, work) = work.split_at_mut(n);
-        let (b10, work) = work.split_at_mut(n);
-        let (b11, work) = work.split_at_mut(n);
+        let (_, work) = tmp_flr.split_at_mut(4 * n);
         let (t0, work) = work.split_at_mut(n);
-        let (t1, work) = work.split_at_mut(n);
-        let (tx, work) = work.split_at_mut(n);
-        let (ty, _) = work.split_at_mut(n);
-
-        // Get the lattice point corresponding to the sampled vector.
-        // TODO: code below works in the FFT domain; on architectures
-        // without a usable hardware FPU, it would be faster to convert
-        // the sampled vector back to integers, then get the lattice
-        // point modulo q with the NTT.
-        tx.copy_from_slice(t0);
-        ty.copy_from_slice(t1);
-        poly::poly_mul_fft(logn, tx, b00);
-        poly::poly_mul_fft(logn, ty, b10);
-        poly::poly_add(logn, tx, ty);
-        ty.copy_from_slice(t0);
-        poly::poly_mul_fft(logn, ty, b01);
-        t0.copy_from_slice(tx);
-        poly::poly_mul_fft(logn, t1, b11);
-        poly::poly_add(logn, t1, ty);
-        poly::iFFT(logn, t0);
-        poly::iFFT(logn, t1);
+        let (t1, _) = work.split_at_mut(n);
 
         // We compute s1, then s2 into buffer s2 (s1 is not retained).
         // We accumulate their squared norm in sqn, with an "overflow"
@@ -778,6 +920,160 @@ pub(crate) mod tests {
             self.fill_bytes(dest);
             Ok(())
         }
+    }
+
+    // Deterministic RNG for the hazmat tests: SHAKE256 over a seed.
+    #[cfg(feature = "hazmat")]
+    struct ShakeRng(SHAKE256);
+    #[cfg(feature = "hazmat")]
+    impl ShakeRng {
+        fn new(seed: &[u8]) -> Self {
+            let mut sh = SHAKE256::new();
+            sh.inject(seed);
+            sh.flip();
+            Self(sh)
+        }
+    }
+    #[cfg(feature = "hazmat")]
+    impl CryptoRng for ShakeRng {}
+    #[cfg(feature = "hazmat")]
+    impl RngCore for ShakeRng {
+        fn next_u32(&mut self) -> u32 {
+            let mut b = [0u8; 4];
+            self.0.extract(&mut b);
+            u32::from_le_bytes(b)
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut b = [0u8; 8];
+            self.0.extract(&mut b);
+            u64::from_le_bytes(b)
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            self.0.extract(dest);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8])
+            -> Result<(), RngError>
+        {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    // Uniform target in Z_q^n from the RNG.
+    #[cfg(feature = "hazmat")]
+    fn random_target(rng: &mut ShakeRng, t: &mut [u16]) {
+        for x in t.iter_mut() {
+            loop {
+                let w = (rng.next_u32() & 0xFFFF) as u16;
+                if w < 61445 {
+                    *x = w % 12289;
+                    break;
+                }
+            }
+        }
+    }
+
+    // a + b*h mod (q, x^512 + 1), schoolbook, values in 0..q.
+    #[cfg(feature = "hazmat")]
+    fn add_mul_h(a: &[i16], b: &[i16], h: &[u16]) -> [u16; 512] {
+        let n = 512;
+        let q = 12289i64;
+        let mut r = [0i64; 512];
+        for i in 0..n {
+            r[i] = a[i] as i64;
+        }
+        for i in 0..n {
+            for j in 0..n {
+                let v = (b[i] as i64) * (h[j] as i64);
+                if i + j < n {
+                    r[i + j] += v;
+                } else {
+                    r[i + j - n] -= v;
+                }
+            }
+        }
+        let mut out = [0u16; 512];
+        for i in 0..n {
+            out[i] = r[i].rem_euclid(q) as u16;
+        }
+        out
+    }
+
+    // The public key h in coefficient form. This crate encodes the
+    // verifying key in NTT form (see decode_inner()), so the decoded
+    // values are converted back.
+    #[cfg(feature = "hazmat")]
+    fn kat_512_h() -> [u16; 512] {
+        let mut h = [0u16; 512];
+        assert!(KAT_512_VK[0] == 0x09);
+        assert!(codec::modq_decode(&KAT_512_VK[1..], &mut h) == Some(896));
+        mq::mqpoly_ext_to_int(9, &mut h);
+        mq::mqpoly_NTT_to_int(9, &mut h);
+        mq::mqpoly_int_to_ext(9, &mut h);
+        h
+    }
+
+    #[cfg(feature = "hazmat")]
+    #[test]
+    fn hazmat_preimage_512() {
+        let mut sk = SigningKeyStandard::decode(&KAT_512_SK).unwrap();
+        let h = kat_512_h();
+        let mut rng = ShakeRng::new(b"hazmat_preimage_512");
+        let mut target = [0u16; 512];
+        let mut s1 = [0i16; 512];
+        let mut s2 = [0i16; 512];
+        let trials = 200;
+        let mut sum = 0u64;
+        for k in 0..trials {
+            random_target(&mut rng, &mut target);
+            assert!(sk.sample_preimage_hazmat(&mut rng, &target,
+                &mut s1, &mut s2));
+            // Check the preimage equation on a few samples (schoolbook is
+            // slow in debug builds).
+            if k < 8 {
+                assert!(add_mul_h(&s1, &s2, &h) == target);
+            }
+            for i in 0..512 {
+                sum += (s1[i] as i64 * s1[i] as i64) as u64;
+                sum += (s2[i] as i64 * s2[i] as i64) as u64;
+            }
+        }
+        // E||(s1, s2)||^2 = 2 n sigma^2, with sigma = 165.736617183 for
+        // n = 512 (about 28.13e6). The mean of 200 samples is within 1%
+        // with overwhelming probability.
+        let mean = (sum as f64) / (trials as f64);
+        let expect = 2.0 * 512.0 * 165.736617183f64 * 165.736617183f64;
+        assert!((mean / expect - 1.0).abs() < 0.01, "mean {} expected {}",
+            mean, expect);
+    }
+
+    // The hedged seed makes the output a function of (key, target, RNG
+    // output); the AVX2 and portable paths must agree.
+    #[cfg(all(feature = "hazmat", not(feature = "no_avx2"),
+        target_arch = "x86_64"))]
+    #[test]
+    fn hazmat_preimage_avx2_matches_portable() {
+        if !fn_dsa_comm::has_avx2() {
+            return;
+        }
+        let mut sk = SigningKeyStandard::decode(&KAT_512_SK).unwrap();
+        let mut target = [0u16; 512];
+        random_target(&mut ShakeRng::new(b"target"), &mut target);
+        let mut a1 = [0i16; 512];
+        let mut a2 = [0i16; 512];
+        let mut b1 = [0i16; 512];
+        let mut b2 = [0i16; 512];
+        sk.use_avx2 = true;
+        assert!(sk.sample_preimage_hazmat(&mut ShakeRng::new(b"seed"),
+            &target, &mut a1, &mut a2));
+        sk.use_avx2 = false;
+        assert!(sk.sample_preimage_hazmat(&mut ShakeRng::new(b"seed"),
+            &target, &mut b1, &mut b2));
+        assert!(a1 == b1 && a2 == b2);
+        // A different RNG output gives a different sample.
+        assert!(sk.sample_preimage_hazmat(&mut ShakeRng::new(b"seed2"),
+            &target, &mut b1, &mut b2));
+        assert!(a2 != b2);
     }
 
     #[test]
