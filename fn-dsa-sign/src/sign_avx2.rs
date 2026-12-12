@@ -152,6 +152,199 @@ pub(crate) unsafe fn compute_basis_avx2_inner(logn: u32,
     poly_avx2::poly_neg(logn, b11);
 }
 
+// The AVX2 sampler type is private to this module.
+#[cfg(feature = "hazmat")]
+pub(crate) fn new_sampler<P: PRNG>(logn: u32, seed: &[u8])
+    -> sampler_avx2::Sampler<P>
+{
+    sampler_avx2::Sampler::<P>::new(logn, seed)
+}
+
+// This is a specialized version of sample_point_inner() (defined in the
+// parent module); it leverages AVX2 intrinsics to speed up operations.
+// The key polynomials are used only to recompute the basis with
+// "small_context".
+#[cfg_attr(not(feature = "small_context"), allow(unused_variables))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn sample_point_avx2_inner<P: PRNG>(logn: u32,
+    samp: &mut sampler_avx2::Sampler<P>,
+    hm: &[u16], f: &[i8], g: &[i8], F: &[i8], G: &[i8],
+    #[cfg(not(feature = "small_context"))]
+    basis: &[flr::FLR],
+    tmp_flr: &mut [flr::FLR])
+{
+    let n = 1usize << logn;
+
+    // Lattice basis is B = [[g, -f], [G, -F]]. We need it in FFT
+    // format, then we compute the Gram matrix G = B*adj(B).
+    // Formulas are:
+    //   g00 = b00*adj(b00) + b01*adj(b01)
+    //   g01 = b00*adj(b10) + b01*adj(b11)
+    //   g10 = b10*adj(b00) + b11*adj(b01)
+    //   g11 = b10*adj(b10) + b11*adj(b11)
+    //
+    // For historical reasons, this implementation uses g00,
+    // g01 and g11 (upper triangle), and omits g10, which is
+    // equal to adj(g01).
+    //
+    // We need the following in tmp_flr:
+    //   g00 g01 g11 b11 b01
+
+    #[cfg(feature = "small_context")]
+    {
+        // We do not have a precomputed basis, we recompute it.
+        compute_basis_inner(logn, f, g, F, G, tmp_flr);
+
+        let (b00, work) = tmp_flr.split_at_mut(n);
+        let (b01, work) = work.split_at_mut(n);
+        let (b10, work) = work.split_at_mut(n);
+        let (b11, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, _) = work.split_at_mut(n);
+
+        // t0 <- b01*adj(b01)
+        t0.copy_from_slice(&*b01);
+        poly_avx2::poly_mulownadj_fft(logn, t0);
+
+        // t1 <- b00*adj(b10)
+        t1.copy_from_slice(&*b00);
+        poly_avx2::poly_muladj_fft(logn, t1, b10);
+
+        // b00 <- b00*adj(b00)
+        poly_avx2::poly_mulownadj_fft(logn, b00);
+
+        // b00 <- g00
+        poly_avx2::poly_add(logn, b00, t0);
+
+        // Save b01 into t0.
+        t0.copy_from_slice(b01);
+
+        // b01 <- g01
+        poly_avx2::poly_muladj_fft(logn, b01, b11);
+        poly_avx2::poly_add(logn, b01, t1);
+
+        // b10 <- b10*adj(b10)
+        poly_avx2::poly_mulownadj_fft(logn, b10);
+
+        // b10 <- g11
+        t1.copy_from_slice(b11);
+        poly_avx2::poly_mulownadj_fft(logn, t1);
+        poly_avx2::poly_add(logn, b10, t1);
+    }
+
+    #[cfg(not(feature = "small_context"))]
+    {
+        // We have the precomputed basis B in FFT format.
+        let (b00, work) = basis.split_at(n);
+        let (b01, work) = work.split_at(n);
+        let (b10, work) = work.split_at(n);
+        let (b11, _) = work.split_at(n);
+
+        let (g00, work) = tmp_flr.split_at_mut(n);
+        let (g01, work) = work.split_at_mut(n);
+        let (g11, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, _) = work.split_at_mut(n);
+
+        g00.copy_from_slice(b00);
+        poly_avx2::poly_mulownadj_fft(logn, g00);
+        t0.copy_from_slice(b01);
+        poly_avx2::poly_mulownadj_fft(logn, t0);
+        poly_avx2::poly_add(logn, g00, t0);
+
+        g01.copy_from_slice(b00);
+        poly_avx2::poly_muladj_fft(logn, g01, b10);
+        t0.copy_from_slice(b01);
+        poly_avx2::poly_muladj_fft(logn, t0, b11);
+        poly_avx2::poly_add(logn, g01, t0);
+
+        g11.copy_from_slice(b10);
+        poly_avx2::poly_mulownadj_fft(logn, g11);
+        t0.copy_from_slice(b11);
+        poly_avx2::poly_mulownadj_fft(logn, t0);
+        poly_avx2::poly_add(logn, g11, t0);
+
+        t0.copy_from_slice(b11);
+        t1.copy_from_slice(b01);
+    }
+
+    // Memory layout at this point:
+    //   g00 g01 g11 b11 b01
+
+    {
+        let (_, work) = tmp_flr.split_at_mut(3 * n);
+        let (b11, work) = work.split_at_mut(n);
+        let (b01, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, _) = work.split_at_mut(n);
+
+        // Set the target (t0,t1) to [hm, 0].
+        // (t1 is not actually set; subsequent computations take into
+        // account that it is conceptually zero)
+        for i in 0..n {
+            t0[i] = flr::FLR::from_i32(hm[i] as i32);
+        }
+
+        // Apply the lattice basis to obtain the real target vector
+        // (after normalization with regard to the modulus).
+        poly_avx2::FFT(logn, t0);
+        t1.copy_from_slice(t0);
+        poly_avx2::poly_mul_fft(logn, t1, b01);
+        poly_avx2::poly_mulconst(logn, t1, -INV_Q);
+        poly_avx2::poly_mul_fft(logn, t0, b11);
+        poly_avx2::poly_mulconst(logn, t0, INV_Q);
+    }
+
+    // b01 and b11 can now be discarded; we move back (t0, t1).
+    tmp_flr.copy_within((5 * n)..(7 * n), 3 * n);
+
+    // Memory layout at this point:
+    //   g00 g01 g11 t0 t1
+
+    {
+        // Apply sampling.
+        let (g00, work) = tmp_flr.split_at_mut(n);
+        let (g01, work) = work.split_at_mut(n);
+        let (g11, work) = work.split_at_mut(n);
+        let (t0, work) = work.split_at_mut(n);
+        let (t1, work) = work.split_at_mut(n);
+        samp.ffsamp_fft(t0, t1, g00, g01, g11, work);
+    }
+
+    // Rearrange layout back to:
+    //   b00 b01 b10 b11 t0 t1
+    tmp_flr.copy_within((3 * n)..(5 * n), 4 * n);
+
+    #[cfg(feature = "small_context")]
+    compute_basis_avx2_inner(logn, f, g, F, G, tmp_flr);
+
+    #[cfg(not(feature = "small_context"))]
+    tmp_flr[..(4 * n)].copy_from_slice(&basis[..(4 * n)]);
+
+    let (b00, work) = tmp_flr.split_at_mut(n);
+    let (b01, work) = work.split_at_mut(n);
+    let (b10, work) = work.split_at_mut(n);
+    let (b11, work) = work.split_at_mut(n);
+    let (t0, work) = work.split_at_mut(n);
+    let (t1, work) = work.split_at_mut(n);
+    let (tx, work) = work.split_at_mut(n);
+    let (ty, _) = work.split_at_mut(n);
+
+    // Get the lattice point corresponding to the sampled vector.
+    tx.copy_from_slice(t0);
+    ty.copy_from_slice(t1);
+    poly_avx2::poly_mul_fft(logn, tx, b00);
+    poly_avx2::poly_mul_fft(logn, ty, b10);
+    poly_avx2::poly_add(logn, tx, ty);
+    ty.copy_from_slice(t0);
+    poly_avx2::poly_mul_fft(logn, ty, b01);
+    t0.copy_from_slice(tx);
+    poly_avx2::poly_mul_fft(logn, t1, b11);
+    poly_avx2::poly_add(logn, t1, ty);
+    poly_avx2::iFFT(logn, t0);
+    poly_avx2::iFFT(logn, t1);
+}
+
 // This is a specialized version of sign_inner() (defined in the parent
 // module); it leverages AVX2 intrinsics to speed up operations.
 #[target_feature(enable = "avx2")]
@@ -192,174 +385,15 @@ pub(crate) unsafe fn sign_avx2_inner<P: PRNG>(
         let hm = &mut tmp_u16[0..n];
         hash_to_point(&nonce, mu, hm);
 
-        // Lattice basis is B = [[g, -f], [G, -F]]. We need it in FFT
-        // format, then we compute the Gram matrix G = B*adj(B).
-        // Formulas are:
-        //   g00 = b00*adj(b00) + b01*adj(b01)
-        //   g01 = b00*adj(b10) + b01*adj(b11)
-        //   g10 = b10*adj(b00) + b11*adj(b01)
-        //   g11 = b10*adj(b10) + b11*adj(b11)
-        //
-        // For historical reasons, this implementation uses g00,
-        // g01 and g11 (upper triangle), and omits g10, which is
-        // equal to adj(g01).
-        //
-        // We need the following in tmp_flr:
-        //   g00 g01 g11 b11 b01
+        // Sample a lattice point close to (hm, 0).
+        sample_point_avx2_inner(logn, &mut samp, hm, f, g, F, G,
+            #[cfg(not(feature = "small_context"))]
+            basis,
+            tmp_flr);
 
-        #[cfg(feature = "small_context")]
-        {
-            // We do not have a precomputed basis, we recompute it.
-            compute_basis_inner(logn, f, g, F, G, tmp_flr);
-
-            let (b00, work) = tmp_flr.split_at_mut(n);
-            let (b01, work) = work.split_at_mut(n);
-            let (b10, work) = work.split_at_mut(n);
-            let (b11, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, _) = work.split_at_mut(n);
-
-            // t0 <- b01*adj(b01)
-            t0.copy_from_slice(&*b01);
-            poly_avx2::poly_mulownadj_fft(logn, t0);
-
-            // t1 <- b00*adj(b10)
-            t1.copy_from_slice(&*b00);
-            poly_avx2::poly_muladj_fft(logn, t1, b10);
-
-            // b00 <- b00*adj(b00)
-            poly_avx2::poly_mulownadj_fft(logn, b00);
-
-            // b00 <- g00
-            poly_avx2::poly_add(logn, b00, t0);
-
-            // Save b01 into t0.
-            t0.copy_from_slice(b01);
-
-            // b01 <- g01
-            poly_avx2::poly_muladj_fft(logn, b01, b11);
-            poly_avx2::poly_add(logn, b01, t1);
-
-            // b10 <- b10*adj(b10)
-            poly_avx2::poly_mulownadj_fft(logn, b10);
-
-            // b10 <- g11
-            t1.copy_from_slice(b11);
-            poly_avx2::poly_mulownadj_fft(logn, t1);
-            poly_avx2::poly_add(logn, b10, t1);
-        }
-
-        #[cfg(not(feature = "small_context"))]
-        {
-            // We have the precomputed basis B in FFT format.
-            let (b00, work) = basis.split_at(n);
-            let (b01, work) = work.split_at(n);
-            let (b10, work) = work.split_at(n);
-            let (b11, _) = work.split_at(n);
-
-            let (g00, work) = tmp_flr.split_at_mut(n);
-            let (g01, work) = work.split_at_mut(n);
-            let (g11, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, _) = work.split_at_mut(n);
-
-            g00.copy_from_slice(b00);
-            poly_avx2::poly_mulownadj_fft(logn, g00);
-            t0.copy_from_slice(b01);
-            poly_avx2::poly_mulownadj_fft(logn, t0);
-            poly_avx2::poly_add(logn, g00, t0);
-
-            g01.copy_from_slice(b00);
-            poly_avx2::poly_muladj_fft(logn, g01, b10);
-            t0.copy_from_slice(b01);
-            poly_avx2::poly_muladj_fft(logn, t0, b11);
-            poly_avx2::poly_add(logn, g01, t0);
-
-            g11.copy_from_slice(b10);
-            poly_avx2::poly_mulownadj_fft(logn, g11);
-            t0.copy_from_slice(b11);
-            poly_avx2::poly_mulownadj_fft(logn, t0);
-            poly_avx2::poly_add(logn, g11, t0);
-
-            t0.copy_from_slice(b11);
-            t1.copy_from_slice(b01);
-        }
-
-        // Memory layout at this point:
-        //   g00 g01 g11 b11 b01
-
-        {
-            let (_, work) = tmp_flr.split_at_mut(3 * n);
-            let (b11, work) = work.split_at_mut(n);
-            let (b01, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, _) = work.split_at_mut(n);
-
-            // Set the target (t0,t1) to [hm, 0].
-            // (t1 is not actually set; subsequent computations take into
-            // account that it is conceptually zero)
-            for i in 0..n {
-                t0[i] = flr::FLR::from_i32(hm[i] as i32);
-            }
-
-            // Apply the lattice basis to obtain the real target vector
-            // (after normalization with regard to the modulus).
-            poly_avx2::FFT(logn, t0);
-            t1.copy_from_slice(t0);
-            poly_avx2::poly_mul_fft(logn, t1, b01);
-            poly_avx2::poly_mulconst(logn, t1, -INV_Q);
-            poly_avx2::poly_mul_fft(logn, t0, b11);
-            poly_avx2::poly_mulconst(logn, t0, INV_Q);
-        }
-
-        // b01 and b11 can now be discarded; we move back (t0, t1).
-        tmp_flr.copy_within((5 * n)..(7 * n), 3 * n);
-
-        // Memory layout at this point:
-        //   g00 g01 g11 t0 t1
-
-        {
-            // Apply sampling.
-            let (g00, work) = tmp_flr.split_at_mut(n);
-            let (g01, work) = work.split_at_mut(n);
-            let (g11, work) = work.split_at_mut(n);
-            let (t0, work) = work.split_at_mut(n);
-            let (t1, work) = work.split_at_mut(n);
-            samp.ffsamp_fft(t0, t1, g00, g01, g11, work);
-        }
-
-        // Rearrange layout back to:
-        //   b00 b01 b10 b11 t0 t1
-        tmp_flr.copy_within((3 * n)..(5 * n), 4 * n);
-
-        #[cfg(feature = "small_context")]
-        compute_basis_avx2_inner(logn, f, g, F, G, tmp_flr);
-
-        #[cfg(not(feature = "small_context"))]
-        tmp_flr[..(4 * n)].copy_from_slice(&basis[..(4 * n)]);
-
-        let (b00, work) = tmp_flr.split_at_mut(n);
-        let (b01, work) = work.split_at_mut(n);
-        let (b10, work) = work.split_at_mut(n);
-        let (b11, work) = work.split_at_mut(n);
+        let (_, work) = tmp_flr.split_at_mut(4 * n);
         let (t0, work) = work.split_at_mut(n);
-        let (t1, work) = work.split_at_mut(n);
-        let (tx, work) = work.split_at_mut(n);
-        let (ty, _) = work.split_at_mut(n);
-
-        // Get the lattice point corresponding to the sampled vector.
-        tx.copy_from_slice(t0);
-        ty.copy_from_slice(t1);
-        poly_avx2::poly_mul_fft(logn, tx, b00);
-        poly_avx2::poly_mul_fft(logn, ty, b10);
-        poly_avx2::poly_add(logn, tx, ty);
-        ty.copy_from_slice(t0);
-        poly_avx2::poly_mul_fft(logn, ty, b01);
-        t0.copy_from_slice(tx);
-        poly_avx2::poly_mul_fft(logn, t1, b11);
-        poly_avx2::poly_add(logn, t1, ty);
-        poly_avx2::iFFT(logn, t0);
-        poly_avx2::iFFT(logn, t1);
+        let (t1, _) = work.split_at_mut(n);
 
         // We compute s1, then s2 into buffer s2 (s1 is not retained).
         // We accumulate their squared norm in sqn, with an "overflow"
