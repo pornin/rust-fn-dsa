@@ -5,7 +5,7 @@
 // Big integers (with AVX2 optimizations)
 // ========================================================================
 
-use super::mp31::{mp_mmul, mp_sub, PRIMES};
+use super::mp31::{ct_barrier, mp_mmul, mp_sub, PRIMES};
 use super::poly_avx2::{mp_add_x8, mp_half_x8, mp_mmul_x8, mp_sub_x8};
 
 #[cfg(target_arch = "x86_64")]
@@ -139,7 +139,7 @@ pub(crate) unsafe fn zint_norm_zero_x8(
     // is lower than, equal to, or greater than x. We thus want to
     // do the subtraction only if r = -1.
     let mut ycc = _mm256_setzero_si256();
-    let ym = _mm256_srai_epi32(yr, 31);
+    let ym = ct_barrier(_mm256_srai_epi32(yr, 31));
     let y31 = _mm256_set1_epi32(0x7FFFFFFF);
     for j in 0..m.len() {
         let yx = _mm256_loadu_si256(xp);

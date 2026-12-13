@@ -22,7 +22,7 @@
 // the number of words matches the size of the slice of another big
 // integer which uses stride 1).
 
-use super::mp31::{mp_add, mp_half, mp_mmul, mp_set_u, mp_sub, PRIMES, tbmask};
+use super::mp31::{ct_barrier, mp_add, mp_half, mp_mmul, mp_set_u, mp_sub, PRIMES, tbmask};
 
 // Multiply m by the small value x (non-negative). x MUST be less than 2^31.
 // The integer m uses base 2^31 with stride 1, and is modified to receive
@@ -126,14 +126,14 @@ pub(crate) fn zint_norm_zero(x: &mut [u32], xstride: usize, m: &[u32]) {
         // If r != 0 then it is either 1 or -1, and we keep its value
         // (comparison result has already been ascertained). Otherwise,
         // we replace it with cc.
-        r |= cc & ((r & 1).wrapping_sub(1));
+        r |= cc & ct_barrier((r & 1).wrapping_sub(1));
     }
 
     // At this point, r = -1, 0 or 1, depending on whether (m-1)/2 is
     // lower than, equal to, or greater than x. We subtract m from x
     // if and only if r < 0.
     let mut cc = 0;
-    let mk = tbmask(r);
+    let mk = ct_barrier(tbmask(r));
     j = 0;
     for i in 0..m.len() {
         let xw = x[j].wrapping_sub(m[i] & mk).wrapping_sub(cc);

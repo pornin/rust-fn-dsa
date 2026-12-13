@@ -62,11 +62,20 @@ pub(crate) fn mp_set_u(v: u32, p: u32) -> u32 {
     w.wrapping_add(p & tbmask(w))
 }
 
+// Return x unchanged, but opaque to the optimizer. Without this, LLVM
+// may turn a mask computed from secret data back into a conditional
+// branch (or, with AVX2, into a masked store), which is not constant-time.
+// The barrier is best-effort; tests under valgrind check the result.
+#[inline(always)]
+pub(crate) fn ct_barrier<T>(x: T) -> T {
+    core::hint::black_box(x)
+}
+
 // Given x (integer modulo p), return its signed normalized value
 // (in [-p/2, +p/2]).
 #[inline(always)]
 pub(crate) fn mp_norm(x: u32, p: u32) -> i32 {
-    let c = tbmask(x.wrapping_sub((p + 1) >> 1));
+    let c = ct_barrier(tbmask(x.wrapping_sub((p + 1) >> 1)));
     x.wrapping_sub(p & !c) as i32
 }
 
